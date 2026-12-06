@@ -1,0 +1,22 @@
+#pragma once
+#include "RadioPort.hpp"
+#include "stm32f4xx_hal.h"
+
+namespace radio {
+// Board resources are initialized once by radio_board_init(), called after HAL/clock/UART init.
+class Stm32RadioPort final : public RadioPort {
+public:
+    explicit Stm32RadioPort(bool resetConnected=false) : resetConnected_(resetConnected) {}
+    void select(bool active) override;
+    bool ready() const override;
+    bool transfer(const uint8_t* tx,uint8_t* rx,size_t size,uint32_t timeoutMs) override;
+    void resetPin(bool asserted) override;
+    bool hasResetPin() const override { return resetConnected_; }
+    uint32_t millis() const override { return HAL_GetTick(); }
+    void delayUs(uint32_t us) override;
+private:
+    bool resetConnected_;
+};
+}
+extern "C" void radio_board_init(void);
+extern "C" uint32_t radio_take_irq_count(void);
