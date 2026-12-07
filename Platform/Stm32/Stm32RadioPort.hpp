@@ -14,6 +14,8 @@ public:
     bool hasResetPin() const override { return resetConnected_; }
     uint32_t millis() const override { return HAL_GetTick(); }
     void delayUs(uint32_t us) override;
+    bool hasTemperatureAdc() const override { return true; }
+    AnalogResult readTemperatureMillivolts(float& millivolts) override;
 private:
     bool resetConnected_;
 };

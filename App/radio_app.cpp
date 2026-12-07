@@ -56,7 +56,7 @@ radio::Error loadProfile(const radio::Profile& p) {
 }
 void help() {
     log("Commands (newline terminated):\r\n"
-        "help | init | status | rx | stop | tx <hex payload> | send19\r\n"
+        "help | init | status | temp | rx | stop | tx <hex payload> | send19\r\n"
         "freq <Hz> | modem <bps> <deviationHz> <bandwidthHz> | power <0..63>\r\n"
         "preamble <bytes> | sync <hex32> | whitening <0|1> | crc <0|1|2>\r\n"
         "length <variable|fixed> <1..120> | address <0..3> <0..255>\r\n"
@@ -114,6 +114,22 @@ void command(char* text) {
         status(name,e);return;
     }
     if(!std::strcmp(name,"sleep")) {status(name,chip.sleep());return;}
+    if(!std::strcmp(name,"temp")) {
+        if(mode!=Mode::Idle) {log("Use stop before temp; GPIO1/SO must also connect to PA1 ADC input\r\n");return;}
+        radio::TemperatureReading reading{};
+        const auto e=chip.readTemperatureCelsius(reading);
+        status("temp",e);
+        if(e==radio::Error::Ok) {
+            // Avoid requiring newlib floating-point printf support.
+            const int centi=int(reading.celsius*100.0f+(reading.celsius>=0?0.5f:-0.5f));
+            const unsigned magnitude=unsigned(centi<0?-centi:centi);
+            const unsigned microvolts=unsigned(reading.millivolts*1000.0f+0.5f);
+            log("CC1125 temperature=%s%u.%02u C voltage=%u.%03u mV (%s)\r\n",
+                centi<0?"-":"",magnitude/100,magnitude%100,microvolts/1000,microvolts%1000,
+                reading.calibrated?"calibrated":"typical estimate; not calibrated");
+        }
+        return;
+    }
     if(!std::strcmp(name,"wake")) {status(name,chip.wake());return;}
     if(!std::strcmp(name,"faulttx") || !std::strcmp(name,"faultrx")) {
         const auto e=chip.startFifoFaultTest(!std::strcmp(name,"faulttx")?radio::FifoFault::TxUnderflow:radio::FifoFault::RxOverflow,10000);

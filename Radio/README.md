@@ -56,6 +56,8 @@ These virtual functions must be implemented by an MCU adapter or a simulated por
 | `hasResetPin()` | Tell the driver whether hardware reset is available |
 | `millis()` | Return a wrapping 32-bit millisecond counter for deadlines |
 | `delayUs(us)` | Wait for the requested microsecond interval |
+| `hasTemperatureAdc()` | Optional capability flag; defaults to false for adapters without an ADC connection |
+| `readTemperatureMillivolts(out)` | Optional synchronous ADC sampling with CSn HIGH and no SPI; returns AnalogResult::Ok, Unsupported or Failed; restores MCU MISO configuration even on failure |
 | Virtual destructor | Supports correct destruction through the base interface |
 
 The driver controls transaction framing and CS timing. The adapter handles MCU-specific peripheral access. Driver calls belong in the main loop or a single owning task, never in an ISR. There is no internal bus lock; applications sharing a bus or using an RTOS must serialize access.
@@ -74,6 +76,8 @@ The driver controls transaction framing and CS timing. The adapter handles MCU-s
 | `Diagnostics` | `marcState`: hardware radio state; `txBytes`/`rxBytes`: FIFO byte counts |
 | `Statistics` | Counts of `txPackets`, `rxPackets`, `crcErrors`, `timeouts`, `rxOverflows`, `txUnderflows`, `recoveries` |
 | `Event` | `kind`: None, PacketReceived, Transmitted or Error; `error`: result/error code |
+| `TemperatureCalibration` | `referenceCelsius`, `referenceMillivolts`, `millivoltsPerCelsius`: voltage-to-temperature calibration; `calibrated`: caller's indicator that measured calibration replaces typical values |
+| `TemperatureReading` | `celsius`, measured `millivolts`, and `calibrated` indicator; only updated on success |
 
 `PacketConfig` fields:
 
@@ -138,6 +142,7 @@ Timeouts must be 1..0x7FFFFFFF milliseconds. Radio-operation deadlines are measu
 | `getState()` | Return software state, not the raw MARCSTATE register |
 | `getStatistics()` | Return a const reference to counters; they persist across radio resets for the lifetime of the driver object |
 | `readRssi(out)` | Read live RSSI and apply profile correction; return InvalidRssi when not valid |
+| `readTemperatureCelsius(out, calibration)` | Synchronous measurement in configured IDLE only; enable the analog path, ask the port for voltage, restore/verify registers, convert to Celsius; defaults to uncalibrated typical values |
 | `readDiagnostics(out)` | Read MARC state and FIFO counts |
 | `readRegister(address, out)` | Read one standard/extended register; blocked during sleep because CS would wake the chip |
 | `writeRegister(address, value)` | Raw diagnostic write; invalidate managed profile/packet configuration |
@@ -159,6 +164,7 @@ After raw mutations, reset/reapply the profile and packet settings before normal
 | `packetValid_` | Managed packet settings have been applied |
 | `packetPending_` | A received payload is waiting for the application to read it |
 | `faultRx_` | Diagnostic RX overflow test is active; normal FIFO draining is suppressed |
+| `temperatureMode_` | Analog GPIO1 mode may be active; temporarily bypass SO-ready polling for write-only restoration while known awake; retained after failed restoration until reset succeeds |
 | `started_` | Millisecond timestamp of the current operation |
 | `timeout_` | Its timeout interval; also reused for receive rearming |
 | `profile_` | Profile metadata, including oscillator/range/RSSI correction; caller register pointer/count are cleared after loading |
@@ -221,6 +227,24 @@ Application:    logs, processes, stores or forwards the data
 The two appended RX status bytes are local metadata, not the transmitted CRC bytes. `readPacket()` does not initiate reception or read the hardware FIFO again. `process()` already performed that transfer.
 
 ## Typical lifecycle and limits
+
+### Temperature API
+
+```cpp
+radio::TemperatureReading result;
+const auto error = chip.readTemperatureCelsius(result);
+if (error == radio::Error::Ok) {
+    // result.celsius is an uncalibrated estimate; result.millivolts is measured voltage.
+}
+```
+
+For calibration, record the measured sensor voltage at a known temperature. Supply a `TemperatureCalibration` with that reference pair, a slope in mV/C, and `calibrated=true`. A second measured point gives slope `(V2-V1)/(T2-T1)`. The conversion is `T = referenceCelsius + (V-referenceMillivolts)/millivoltsPerCelsius`. Defaults are TI's typical values at 3 V radio supply; they are not a per-device calibration. Keep calibration and measurement supply conditions consistent.
+
+No ADC service was made mandatory: older ports still compile and return Unsupported for temperature. The STM32 adapter uses PA1/ADC1_IN1, additionally wired to the radio GPIO1/SO net. Consult the project README for wiring. This pin is an ADC input, while the existing PB14 is SPI **MISO input**; the MCU does not drive either pin onto the radio output.
+
+The driver saves all four modified registers, keeps temporary writes out of its configuration cache, and reads them back after restoration. It returns Busy during sleep, TX/RX or pending packet/event ownership. ADC failure returns Adc after restoration. Non-finite/out-of-range measurements return InvalidTemperature. Restoration failure returns RecoveryFailed and invalidates managed operation until reinitialization. A successful read leaves the radio in IDLE without generating a packet event. Temperature measurement is not part of packet acquisition and does not run automatically.
+
+Host tests cover typical/calibrated/negative temperatures, invalid calibration, ADC failure, unsupported ports, setup-write failures, register restoration, operation conflicts, restoration failure/reset recovery, and subsequent packet transmission. Actual analog accuracy still requires board measurements.
 
 1. Initialize the platform peripherals, then call `begin()` and check its result.
 2. Call `applyProfile()` and `configurePacket()`, checking both results.

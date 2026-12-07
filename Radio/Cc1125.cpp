@@ -16,7 +16,7 @@ bool registerAddress(uint16_t a) { return a <= 0x2E || (a >= 0x2F00 && a <= 0x2F
 const char* errorName(Error error) {
     static constexpr const char* names[] = {"OK","Busy","InvalidArgument","NotConfigured",
         "WrongPart","SPI","Timeout","BufferTooSmall","NoPacket","CRC","MalformedPacket",
-        "RxOverflow","TxUnderflow","InvalidRSSI","Unsupported","RecoveryFailed"};
+        "RxOverflow","TxUnderflow","InvalidRSSI","Unsupported","RecoveryFailed","ADC","InvalidTemperature"};
     const auto index = static_cast<size_t>(error);
     return index < sizeof(names)/sizeof(names[0]) ? names[index] : "Unknown";
 }
@@ -28,6 +28,9 @@ int Cc1125::cacheIndex(uint16_t address) {
 void Cc1125::deselect() { port_.delayUs(1); port_.select(false); port_.delayUs(1); }
 Error Cc1125::selectReady() {
     port_.select(true);
+    // Entered only after confirmed IDLE. Analog SO cannot supply a reliable
+    // digital ready indication; use write-only restoration through SI/SCLK.
+    if(temperatureMode_) {port_.delayUs(10);return Error::Ok;}
     const uint32_t start = port_.millis();
     while (!port_.ready()) {
         if (uint32_t(port_.millis()-start) >= 20) { deselect(); return Error::Timeout; }
@@ -153,6 +156,7 @@ Error Cc1125::reset() {
     profileValid_=packetValid_=packetPending_=faultRx_=false;
     event_={}; cached_.fill(false);
     auto e=command(SRES);
+    if(e==Error::Ok) temperatureMode_=false;
     Identity id{};
     if (e==Error::Ok) e=readIdentity(id);
     if (e==Error::Ok && id.part!=0x58) e=Error::WrongPart;
@@ -382,6 +386,62 @@ Error Cc1125::readRssi(int16_t& dbm) {
     if(e!=Error::Ok) return e;
     if(!(low&1) || high==0x80) return Error::InvalidRssi;
     dbm=int16_t(int8_t(high))+profile_.rssiOffsetDb;
+    return Error::Ok;
+}
+Error Cc1125::readTemperatureCelsius(TemperatureReading& reading,
+                                    const TemperatureCalibration& calibration) {
+    auto e=operationAllowed();
+    if(e!=Error::Ok) return e;
+    if(!port_.hasTemperatureAdc()) return Error::Unsupported;
+    if(!std::isfinite(calibration.referenceCelsius) ||
+       !std::isfinite(calibration.referenceMillivolts) ||
+       !std::isfinite(calibration.millivoltsPerCelsius) ||
+       calibration.referenceMillivolts<=0 || calibration.millivoltsPerCelsius<=0)
+        return Error::InvalidArgument;
+    e=waitIdle();
+    if(e!=Error::Ok) return e;
+    // Set analog routing first, GPIO1 analog mode last. Never cache temporary writes.
+    constexpr uint16_t addresses[]{reg::ATEST,reg::ATEST_MODE,reg::GBIAS1,reg::IOCFG1};
+    constexpr uint8_t values[]{0x2A,0x0C,0x07,0x80};
+    uint8_t saved[4]{};
+    for(size_t i=0;i<4;++i) {
+        e=readRegister(addresses[i],saved[i]);if(e!=Error::Ok) return e;
+    }
+    for(size_t i=0;i<4 && e==Error::Ok;++i) {
+        if(i==3) temperatureMode_=true; // Even a failed transfer may have changed IOCFG1
+        e=put(addresses[i],values[i],false);
+    }
+    float mv=0;
+    if(e==Error::Ok) {
+        port_.delayUs(1000); // Conservative settling interval; no SPI while sampling
+        const auto result=port_.readTemperatureMillivolts(mv);
+        e=result==AnalogResult::Ok?Error::Ok:
+            result==AnalogResult::Unsupported?Error::Unsupported:Error::Adc;
+    }
+    // Restore GPIO1 first, without relying on its analog voltage as CHIP_RDYn.
+    auto restoration=put(reg::IOCFG1,saved[3],false);
+    if(restoration==Error::Ok) temperatureMode_=false;
+    for(size_t i=0;i<3;++i) {
+        const auto r=put(addresses[i],saved[i],false);
+        if(r!=Error::Ok) restoration=r;
+    }
+    // Verify all saved fields after digital SPI has been restored.
+    if(restoration==Error::Ok) for(size_t i=0;i<4;++i) {
+        uint8_t v=0;const auto r=readRegister(addresses[i],v);
+        if(r!=Error::Ok || v!=saved[i]) {restoration=Error::RecoveryFailed;break;}
+    }
+    if(restoration!=Error::Ok) {
+        // No normal operations until reset/reinitialization; keep the result untouched.
+        temperatureMode_=true;
+        state_=State::Fault;profileValid_=packetValid_=false;
+        return Error::RecoveryFailed;
+    }
+    if(e!=Error::Ok) return e;
+    const float c=calibration.referenceCelsius+
+        (mv-calibration.referenceMillivolts)/calibration.millivoltsPerCelsius;
+    if(!std::isfinite(mv) || !std::isfinite(c) || mv<=0 || c < -40 || c > 85)
+        return Error::InvalidTemperature;
+    reading={c,mv,calibration.calibrated};
     return Error::Ok;
 }
 void Cc1125::process() {

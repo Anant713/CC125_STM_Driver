@@ -18,6 +18,7 @@ Use the Nucleo's ST-LINK USB connection for flashing and the virtual COM port. O
 | PB15 | SI | MOSI |
 | PB12 | CSn | Software chip select |
 | PA0 | GPIO2 | Packet sync/end event |
+| PA1 | GPIO1/SO, branch from the existing MISO net | ADC1 channel 1 for temperature |
 | GND | GND | Shared ground |
 | PC7 | RESET_N, optional | Disabled in the adapter constructor until actually wired |
 
@@ -144,6 +145,35 @@ The TX/RX FIFOs are 128-byte hardware queues. A FIFO fault is different from a C
 Build with `-DCC1125_ENABLE_FAULT_TESTS=ON` to enable `faulttx` and `faultrx`. Both have a 10-second deadline. They return `Unsupported` in the normal build. For `faultrx`, start repeated Studio Packet TX after issuing the command. After either test, verify `status` counters, then send/receive a normal packet; that successful subsequent packet is the recovery acceptance check. No automatic retry is attempted for the damaged packet.
 
 ## Architecture and API
+
+### CC1125 temperature measurement
+
+Add one wire: **CC1125 GPIO1/SO to STM32 PA1**, while keeping its existing connection to PB14/MISO:
+
+```text
+CC1125 GPIO1/SO ──┬── PB14: STM32 SPI2 MISO input
+                 └── PA1:  STM32 ADC1 channel 1 input
+```
+
+There is one driving output (the radio) and two receiving inputs. Joining these inputs is not an output-to-output short. Never connect this net to STM32 MOSI or a GPIO configured as an output. PA1 is always analog/no-pull; during measurement PB14 temporarily becomes analog/no-pull too, then returns to SPI mode. Keep the branch short, use common ground and compatible powered 3.3 V logic. Do not add a large capacitor to this shared net: it would load the SPI waveform as well. This setup assumes the existing dedicated radio SPI wiring; do not let another SPI device or the BOOSTXL USB controller drive the net during measurement.
+
+The IOC now includes PA1/ADC1 and VREFINT. As with SPI/TIM2, the runtime adapter supplies initialization; the hand-edited IOC has not been regenerated/validated in CubeMX. ADC1 is reserved for this adapter. It uses 12-bit single conversions, APB2/4 clock (21 MHz at the current clock), 480-cycle sampling, a discarded first sample after channel changes, and averages 32 samples. The internal reference and factory calibration word compensate for MCU VDDA. That is a reference-voltage measurement, not measurement of the STM32 temperature sensor.
+
+Build/flash the normal Debug ELF, then run:
+
+```text
+stop
+temp
+send19
+```
+
+The last command checks that ordinary TX still works after temperature sampling. `temp` reports the CC1125 sensor voltage in mV and estimated temperature in Celsius. It neither transmits a temperature packet nor starts periodic sensing. With the added PA1 wire disconnected, readings are floating and unreliable; a plausible number is not proof of correct wiring.
+
+The driver requires configured IDLE with no unread packet/event, saves IOCFG1/ATEST/ATEST_MODE/GBIAS1, enables TI's analog temperature path, samples with CSn HIGH, and restores/verifies the saved settings. It does not sample while SPI clocks are running. During analog mode the driver does not trust SO as digital chip-ready; restoration uses write-only SPI while the radio is known awake. If restoration cannot be verified it enters Fault: use `init` and check that initialization succeeds before continuing. `ADC` means sampling failed; `InvalidTemperature` means the result was non-finite or outside the supported -40..85 C range. These errors alone cannot identify every wiring fault.
+
+The default conversion uses TI's typical 3 V values (794.78 mV at 25 C, slope 2.6733 mV/C), so the console explicitly labels it uncalibrated. The radio supply may be different from the MCU ADC reference. Sensor offset varies between chips; supply voltage and ADC errors also affect accuracy. Use `TemperatureCalibration` in the API for single- or two-point calibration at the intended radio supply voltage. No calibration is saved to flash automatically. See [TI SWRA415D](https://www.ti.com/lit/pdf/swra415) for sensor configuration and calibration, and [ST DS10314, table 75](https://www.st.com/resource/en/datasheet/stm32f411re.pdf#page=121) for the MCU reference calibration.
+
+The firmware and host tests have been built/run for this addition. Physical temperature accuracy, ADC settling and SPI behavior with the extra wire remain to be checked on the board.
 
 | Location | Responsibility |
 |---|---|

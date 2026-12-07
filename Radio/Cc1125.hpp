@@ -6,7 +6,7 @@ namespace radio {
 enum class Error : uint8_t {
     Ok, Busy, InvalidArgument, NotConfigured, WrongPart, Spi, Timeout,
     BufferTooSmall, NoPacket, Crc, MalformedPacket, RxOverflow, TxUnderflow,
-    InvalidRssi, Unsupported, RecoveryFailed
+    InvalidRssi, Unsupported, RecoveryFailed, Adc, InvalidTemperature
 };
 const char* errorName(Error error);
 enum class State : uint8_t { Uninitialized, Idle, Receiving, Transmitting, Sleeping, Fault };
@@ -54,6 +54,19 @@ struct Statistics {
     uint32_t rxOverflows{0}, txUnderflows{0}, recoveries{0};
 };
 enum class FifoFault : uint8_t { TxUnderflow, RxOverflow };
+struct TemperatureCalibration {
+    // TI SWRA415D typical values at radio VDD=3 V; replace with measured
+    // calibration for accuracy. Keep radio supply the same as during calibration.
+    float referenceCelsius{25.0f};
+    float referenceMillivolts{794.78f};
+    float millivoltsPerCelsius{2.6733f};
+    bool calibrated{false};
+};
+struct TemperatureReading {
+    float celsius{0};
+    float millivolts{0};
+    bool calibrated{false};
+};
 
 class Cc1125 {
 public:
@@ -84,6 +97,9 @@ public:
     State getState() const { return state_; }
     const Statistics& getStatistics() const { return statistics_; }
     Error readRssi(int16_t& dbm);
+    // IDLE only, synchronous. Does not interrupt RX/TX or consume packet events.
+    Error readTemperatureCelsius(TemperatureReading& reading,
+                                 const TemperatureCalibration& calibration = {});
     Error readDiagnostics(Diagnostics& diagnostics);
     Error readRegister(uint16_t address, uint8_t& value);
     // Raw mutations invalidate managed configuration. Reapply profile afterwards.
@@ -97,6 +113,7 @@ private:
     State state_{State::Uninitialized};
     bool profileValid_{false}, packetValid_{false}, packetPending_{false};
     bool faultRx_{false};
+    bool temperatureMode_{false}; // SO cannot be trusted as digital ready in analog mode
     uint32_t started_{0}, timeout_{0};
     Profile profile_{};
     PacketConfig packet_{};

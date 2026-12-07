@@ -27,6 +27,10 @@ struct FakePort final : RadioPort {
     unsigned transactions=0;
     unsigned calibrations=0;
     bool stuckCalibration=false,midWins=false;
+    bool adcPresent=true,breakRestoration=false;
+    float temperatureMv=794.78f;
+    AnalogResult adcResult=AnalogResult::Ok;
+    int failWriteAddress=-1;
     FakePort(){defaults();}
     void defaults() {
         regs.fill(0);regs[reg::PARTNUMBER]=part;regs[reg::PARTVERSION]=0x21;
@@ -84,6 +88,7 @@ struct FakePort final : RadioPort {
                     if(reading) {CHECK(!rx.empty());in[i]=rx.front();rx.pop_front();}
                     else tx.push_back(b);
                 } else {
+                    if(!reading && address==failWriteAddress) {failWriteAddress=-1;return false;}
                     if(reading) in[i]=read(address);else regs[address]=b;
                     if(burst) ++address;
                 }
@@ -95,6 +100,14 @@ struct FakePort final : RadioPort {
     bool hasResetPin() const override {return false;}
     uint32_t millis() const override {return uint32_t(us/1000);}
     void delayUs(uint32_t value) override {us+=value;}
+    bool hasTemperatureAdc() const override {return adcPresent;}
+    AnalogResult readTemperatureMillivolts(float& mv) override {
+        CHECK(!selected);
+        CHECK(regs[reg::IOCFG1]==0x80 && regs[reg::ATEST]==0x2A &&
+              regs[reg::ATEST_MODE]==0x0C && regs[reg::GBIAS1]==7);
+        if(breakRestoration) failWriteAddress=reg::IOCFG1;
+        mv=temperatureMv;return adcResult;
+    }
     void finishTx(){tx.clear();regs[reg::MARCSTATE]=1;}
     void receive(const std::vector<uint8_t>& bytes,bool crc=true,bool variable=true) {
         if(variable) rx.push_back(uint8_t(bytes.size()));
@@ -233,7 +246,59 @@ void userProfileAndCalibration() {
     CHECK(f.chip.calibrate()==Error::Timeout);CHECK(f.chip.getState()==State::Fault);
     CHECK(f.port.regs[reg::FS_CAL2]==original);
 }
+void temperatureSensing() {
+    Fixture f;
+    constexpr uint16_t addresses[]{reg::IOCFG1,reg::ATEST,reg::ATEST_MODE,reg::GBIAS1};
+    uint8_t saved[4];for(size_t i=0;i<4;++i) saved[i]=f.port.regs[addresses[i]];
+    auto restored=[&]() {for(size_t i=0;i<4;++i) CHECK(f.port.regs[addresses[i]]==saved[i]);CHECK(!f.port.selected);};
+    TemperatureReading reading{};
+    CHECK(f.chip.readTemperatureCelsius(reading)==Error::Ok);
+    CHECK(std::fabs(reading.celsius-25)<0.01 && !reading.calibrated);restored();
+    TemperatureCalibration calibration{20.0f,780.0f,2.5f,true};
+    f.port.temperatureMv=805;
+    CHECK(f.chip.readTemperatureCelsius(reading,calibration)==Error::Ok);
+    CHECK(std::fabs(reading.celsius-30)<0.01 && reading.calibrated);restored();
+    f.port.temperatureMv=705;
+    CHECK(f.chip.readTemperatureCelsius(reading,calibration)==Error::Ok);
+    CHECK(std::fabs(reading.celsius+10)<0.01);restored();
+    calibration.millivoltsPerCelsius=0;
+    CHECK(f.chip.readTemperatureCelsius(reading,calibration)==Error::InvalidArgument);
+    f.port.temperatureMv=3300;
+    CHECK(f.chip.readTemperatureCelsius(reading)==Error::InvalidTemperature);restored();
+    f.port.adcResult=AnalogResult::Failed;
+    CHECK(f.chip.readTemperatureCelsius(reading)==Error::Adc);restored();
+    f.port.adcResult=AnalogResult::Ok;f.port.temperatureMv=794.78f;
+    f.port.adcPresent=false;const auto n=f.port.transactions;
+    CHECK(f.chip.readTemperatureCelsius(reading)==Error::Unsupported);CHECK(f.port.transactions==n);
+    f.port.adcPresent=true;
+    for(const auto address:addresses) {
+        f.port.failWriteAddress=address;
+        CHECK(f.chip.readTemperatureCelsius(reading)==Error::Spi);restored();
+    }
+    CHECK(f.chip.startReceive(1000)==Error::Ok);
+    CHECK(f.chip.readTemperatureCelsius(reading)==Error::Busy);
+    f.port.receive({1,2,3});f.chip.process();f.chip.getEvent();
+    CHECK(f.chip.readTemperatureCelsius(reading)==Error::Busy);
+    PacketInfo info{};uint8_t packet[3];CHECK(f.chip.readPacket(packet,3,info)==Error::Ok);
+    CHECK(f.chip.readTemperatureCelsius(reading)==Error::Ok);restored();
+    CHECK(f.chip.startTransmit(packet,3,1000)==Error::Ok);
+    CHECK(f.chip.readTemperatureCelsius(reading)==Error::Busy);
+    f.port.finishTx();f.chip.process();f.chip.getEvent();
+    CHECK(f.chip.sleep()==Error::Ok);CHECK(f.chip.readTemperatureCelsius(reading)==Error::Busy);
+    CHECK(f.chip.wake()==Error::Ok);restored();
+    f.port.breakRestoration=true;
+    CHECK(f.chip.readTemperatureCelsius(reading)==Error::RecoveryFailed);
+    CHECK(f.chip.getState()==State::Fault);
+    CHECK(f.chip.startReceive(1000)==Error::NotConfigured);
+    f.port.breakRestoration=false;
+    CHECK(f.chip.reset()==Error::Ok);
+    CHECK(f.chip.applyProfile(profiles::studio1k2)==Error::Ok);
+    CHECK(f.chip.configurePacket(f.packet)==Error::Ok);
+    CHECK(f.chip.startTransmit(packet,3,1000)==Error::Ok);
+    f.port.finishTx();f.chip.process();CHECK(f.chip.getEvent().kind==EventKind::Transmitted);
+}
 int main() {
     protocolAndConfig();packetTxRx();faultsAndRecovery();sleepAndOwnership();userProfileAndCalibration();
+    temperatureSensing();
     std::puts("PASS: configuration, SPI framing, packet bounds, CRC, FIFO recovery, deadlines, sleep, ownership");
 }
