@@ -1,4 +1,7 @@
 #include "radio_app.h"
+#include "Fx25.hpp"
+#include "Fx25Rx.hpp"
+#include "Profiles/Fx25_9600.hpp"
 #include "Cc1125.hpp"
 #include "Registers.hpp"
 #include "Profiles/Studio1k2.hpp"
@@ -19,7 +22,11 @@ volatile bool uartOverflow=false;
 radio::Stm32RadioPort port(false); // RESET_N not assumed connected
 radio::Cc1125 chip(port);
 radio::PacketConfig packet;
-enum class Mode { Idle, Rx, Burst, Ping, Pong };
+fx25::Burst burst;
+bool fxProfile=false,fxActive=false;
+fx25::Decoder decoder;
+uint32_t rxBytes=0,tags=0,rsFails=0,badFrames=0,frames=0;
+enum class Mode { Idle, FxRx, Rx, Burst, Ping, Pong };
 Mode mode=Mode::Idle;
 char line[300]{};
 size_t lineLength=0;
@@ -46,6 +53,7 @@ void packetLog(const char* label,const uint8_t* data,size_t length) {
     log("%s len=%u HEX=%s\r\n",label,unsigned(length),hex);
 }
 radio::Error loadProfile(const radio::Profile& p) {
+    fxProfile=false;
     mode=Mode::Idle;waitingReply=false;
     auto e=chip.reset();
     if(e==radio::Error::Ok) e=chip.applyProfile(p);
@@ -55,6 +63,8 @@ radio::Error loadProfile(const radio::Profile& p) {
     return e;
 }
 void help() {
+    log("fxrx (continuous FX.25 RX after profile fx25) | stop | status\r\n");
+    log("profile fx25 | fxsend <07|05> <ASCII> | fxdump <07|05> <ASCII>\r\n");
     log("Commands (newline terminated):\r\n"
         "help | init | status | temp | rx | stop | tx <hex payload> | send19\r\n"
         "freq <Hz> | modem <bps> <deviationHz> <bandwidthHz> | power <0..63>\r\n"
@@ -88,6 +98,38 @@ void command(char* text) {
     char* c=std::strtok(nullptr," \t");char* extra=std::strtok(nullptr," \t");
     if(extra) {log("Too many arguments\r\n");return;}
     if(!std::strcmp(name,"help")) {help();return;}
+    if(!std::strcmp(name,"fxrx")) {
+        if(a || !fxProfile || mode!=Mode::Idle) {
+            log("Use stop, profile fx25, then fxrx without arguments\r\n");return;
+        }
+        auto e=chip.startStreamReceive();
+        if(e==radio::Error::Ok) {
+            decoder={};
+            rxBytes=tags=rsFails=badFrames=frames=0;
+            mode=Mode::FxRx;
+        }
+        status("FX.25 RX",e);
+        return;
+    }
+    if(!std::strcmp(name,"fxsend") || !std::strcmp(name,"fxdump")) {
+        if(!a || !b || c || (std::strcmp(a,"07") && std::strcmp(a,"05"))) {
+            log("Use %s 07|05 <ASCII without spaces>\r\n",name);return;
+        }
+        if(!fx25::encode(uint8_t(a[1]-'0'),reinterpret_cast<const uint8_t*>(b),std::strlen(b),burst)) {
+            log("Stuffed frame too long for Tag %s\r\n",a);return;
+        }
+        if(!std::strcmp(name,"fxdump")) {
+            log("FX.25 Tag %s FIFO bytes in order\r\n",a);
+            for(size_t i=0;i<burst.length;i+=64)
+                packetLog("FIFO",burst.bytes+i,burst.length-i<64?burst.length-i:64);
+            return;
+        }
+        if(!fxProfile || mode!=Mode::Idle) {log("Stop radio and select profile fx25 first\r\n");return;}
+        const auto e=chip.startStreamTransmit(burst.bytes,burst.length,2000);
+        fxActive=e==radio::Error::Ok;
+        status("FX.25 TX queued",e);
+        return;
+    }
     if(!std::strcmp(name,"status")) {
         radio::Diagnostics d{};const auto e=chip.readDiagnostics(d);
         const auto& s=chip.getStatistics();
@@ -95,17 +137,29 @@ void command(char* text) {
         log("TX=%lu RX=%lu CRC=%lu timeout=%lu RXoverflow=%lu TXunderflow=%lu recoveries=%lu\r\n",
             (unsigned long)s.txPackets,(unsigned long)s.rxPackets,(unsigned long)s.crcErrors,
             (unsigned long)s.timeouts,(unsigned long)s.rxOverflows,(unsigned long)s.txUnderflows,(unsigned long)s.recoveries);
+        if(mode==Mode::FxRx || rxBytes)
+            log("FX RX bytes=%lu tags=%lu RSfail=%lu HDLCfail=%lu valid=%lu\r\n",
+                (unsigned long)rxBytes,(unsigned long)tags,(unsigned long)rsFails,
+                (unsigned long)badFrames,(unsigned long)frames);
         log("ping ACK=%lu replyTimeout=%lu unexpected=%lu\r\n",(unsigned long)acknowledged,
             (unsigned long)replyTimeouts,(unsigned long)unexpectedReplies);return;
     }
     if(!std::strcmp(name,"stop")) {mode=Mode::Idle;waitingReply=false;status("stop",chip.cancel());return;}
     if(!std::strcmp(name,"init")) {status("init",loadProfile(radio::profiles::user));return;}
     if(!std::strcmp(name,"profile")) {
+        if(a && !std::strcmp(a,"fx25") && !b) {
+            mode=Mode::Idle;waitingReply=false;
+            packet=radio::PacketConfig{};
+            const auto e=radio::profiles::loadFx25(chip,packet);
+            fxProfile=e==radio::Error::Ok;
+            status("FX.25 869225000 Hz 9600 bps dev 4800 Hz",e);
+            return;
+        }
         if(a && (!std::strcmp(a,"user") || !std::strcmp(a,"1k2") || !std::strcmp(a,"50k"))) {
             status("profile",loadProfile(!std::strcmp(a,"user")?radio::profiles::user:
                 !std::strcmp(a,"1k2")?radio::profiles::studio1k2:radio::profiles::studio50k));
             log("Default carrier ~869224854 Hz; use freq to match Studio. Packet preamble=3.\r\n");
-        } else log("Use profile user, profile 1k2 or profile 50k\r\n");
+        } else log("Use profile user, profile 1k2, profile 50k or profile fx25\r\n");
         return;
     }
     if(!std::strcmp(name,"rx") || !std::strcmp(name,"pong")) {
@@ -159,6 +213,7 @@ void command(char* text) {
     }
     if(!std::strcmp(name,"freq")) {
         const auto e=chip.setFrequencyHz(x,y);status(name,e);
+        if(e==radio::Error::Ok) fxProfile=false;
         if(e==radio::Error::Ok) log("Actual carrier %lu Hz\r\n",(unsigned long)y);
         return;
     }
@@ -167,6 +222,7 @@ void command(char* text) {
         radio::ActualModemConfig actual{};
         const auto e=number(b,y)&&number(c,z)?chip.configureModem({x,y,z},actual):radio::Error::InvalidArgument;
         status(name,e);
+        if(e==radio::Error::Ok) fxProfile=false;
         if(e==radio::Error::Ok) log("Actual bps=%lu dev=%lu Hz BW=%lu Hz; analog tuning remains profile-specific\r\n",
             (unsigned long)actual.bitRate,(unsigned long)actual.deviationHz,(unsigned long)actual.bandwidthHz);return;
     }
@@ -180,7 +236,55 @@ void command(char* text) {
     const auto e=chip.configurePacket(candidate);status(name,e);if(e==radio::Error::Ok) packet=candidate;
 }
 // 'length' has a string first argument and is handled before numeric commands.
+void pollFxRx() {
+    uint8_t data[96];
+    size_t count=0;
+    if(chip.readStream(data,sizeof(data),count)!=radio::Error::Ok) {
+        mode=Mode::Idle; // process the driver's error event in the main loop
+        return;
+    }
+    rxBytes+=count;
+    for(size_t i=0;i<count;++i) for(int j=7;j>=0;--j) {
+        const auto result=decoder.push((data[i]>>j)&1);
+        switch(result) {
+        case fx25::Result::None:break;
+        case fx25::Result::Tag:
+            ++tags;
+            log("FX.25 tag=%02u distance=%u/64\r\n",decoder.tag,decoder.distance);
+            break;
+        case fx25::Result::RsFail:
+            ++rsFails;log("FX.25 RS FAIL\r\n");break;
+        case fx25::Result::HdlcFail:
+        case fx25::Result::FcsFail:
+            ++badFrames;
+            log("RS OK corrected=%u HDLC %s FAIL\r\n",decoder.corrected,
+                result==fx25::Result::FcsFail?"FCS":"framing");
+            break;
+        case fx25::Result::Frame: {
+            ++frames;
+            // Pluto sends a two-address AX.25 UI frame with a 16-byte header.
+            char info[224]{};
+            for(size_t n=16;n<decoder.length;++n) {
+                auto v=decoder.frame[n];
+                info[n-16]=v>=32 && v<127?char(v):'.';
+            }
+            log("FX.25 tag=%02u RS OK corrected=%u HDLC FCS OK info=%s\r\n",
+                decoder.tag,decoder.corrected,info);
+            break;
+        }
+        }
+    }
+}
+
 void dispatch(char* text) {
+    if(mode==Mode::FxRx && std::strcmp(text,"stop") && std::strcmp(text,"status")) {
+        log("FX RX active; use status or stop\r\n");return;
+    }
+    if(fxActive) {
+        if(!std::strcmp(text,"stop")) {fxActive=false;status("stop",chip.cancel());}
+        else log("FX busy\r\n");
+        return;
+    }
     if(std::strncmp(text,"length ",7)==0) {
         char kind[12]{},tail=0;unsigned n=0;
         if(std::sscanf(text+7,"%11s %u %c",kind,&n,&tail)!=2 || !n || n>120 ||
@@ -206,10 +310,17 @@ extern "C" void radio_app_init(void) {
 extern "C" void radio_app_process(void) {
     // IRQ is a hint; polling ensures disconnected/missed GPIO edges cannot hang an operation.
     const auto now=HAL_GetTick();
-    if(radio_take_irq_count() || uint32_t(now-lastPoll)>=1) {lastPoll=now;chip.process();}
+    if(radio_take_irq_count() || uint32_t(now-lastPoll)>=1) {
+        lastPoll=now;
+        if(mode==Mode::FxRx) pollFxRx(); else chip.process();
+    }
     const auto event=chip.getEvent();
     if(event.kind==radio::EventKind::Transmitted) {
-        packetLog("TX complete",sent,sentLength);HAL_GPIO_TogglePin(GPIOA,GPIO_PIN_5);
+        if(fxActive) {
+            fxActive=false;
+            log("FX.25 TX complete len=%u\r\n",unsigned(burst.length));
+        } else packetLog("TX complete",sent,sentLength);
+        HAL_GPIO_TogglePin(GPIOA,GPIO_PIN_5);
         if(mode==Mode::Ping) {
             waitingReply=true;replyStarted=HAL_GetTick();
             status("wait ACK",chip.startReceive(3000));
@@ -236,6 +347,7 @@ extern "C" void radio_app_process(void) {
             } else if(mode==Mode::Rx) status("listen",chip.startReceive(10000));
         } else status("read packet",e);
     } else if(event.kind==radio::EventKind::Error) {
+        fxActive=false;
         status("radio error",event.error);
         if(mode==Mode::Ping && waitingReply) {++replyTimeouts;waitingReply=false;nextAction=HAL_GetTick()+500;}
         if(chip.getState()==radio::State::Fault) mode=Mode::Idle;

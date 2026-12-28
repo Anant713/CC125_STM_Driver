@@ -13,3 +13,7 @@ add_test(NAME cc1125_protocol_and_recovery COMMAND cc1125_tests)
 add_executable(cc1125_fault_disabled test_fault_disabled.cpp ../Radio/Cc1125.cpp)
 target_include_directories(cc1125_fault_disabled PRIVATE ../Radio)
 add_test(NAME cc1125_faults_disabled_by_default COMMAND cc1125_fault_disabled)
+
+add_executable(fx25_tests test_fx25.cpp ../Protocol/Fx25.cpp ../Protocol/Fx25Rx.cpp)
+target_include_directories(fx25_tests PRIVATE ../Protocol)
+add_test(NAME fx25_reference_vectors COMMAND fx25_tests)

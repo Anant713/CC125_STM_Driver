@@ -82,8 +82,14 @@ public:
     Error setFrequencyHz(uint32_t requested, uint32_t& actual);
     Error setTxPower(uint8_t paPowerRamp); // 0..63 raw field, not claimed dBm
     Error calibrate();
+    // Copies an already serialized burst. Call process() regularly while on air.
+    static constexpr size_t MaxStream = 512;
+    Error startStreamTransmit(const uint8_t* bytes, size_t length, uint32_t timeoutMs);
     Error startTransmit(const uint8_t* payload, size_t length, uint32_t timeoutMs);
     Error transmitBlocking(const uint8_t* payload, size_t length, uint32_t timeoutMs);
+    // Continuous unframed RX. Drain frequently with readStream until cancel().
+    Error startStreamReceive();
+    Error readStream(uint8_t* dest,size_t capacity,size_t& count);
     Error startReceive(uint32_t timeoutMs); // Finite deadline required
     Error readPacket(uint8_t* destination, size_t capacity, PacketInfo& info);
     Error stopReceive();
@@ -110,8 +116,14 @@ public:
 private:
     static constexpr size_t CacheSize = 47 + 58;
     RadioPort& port_;
+    std::array<uint8_t, MaxStream> stream_{};
+    size_t streamLength_{0}, queued_{0};
+    bool infinite_{false};
+    Error serviceStream(uint8_t fifoBytes);
+    Error restorePacketFields();
     State state_{State::Uninitialized};
     bool profileValid_{false}, packetValid_{false}, packetPending_{false};
+    bool streamRx_{false};
     bool faultRx_{false};
     bool temperatureMode_{false}; // SO cannot be trusted as digital ready in analog mode
     uint32_t started_{0}, timeout_{0};

@@ -2,6 +2,8 @@
 
 C++17 packet driver with an STM32 HAL SPI adapter, a UART packet console and host-side protocol tests. CubeMX startup remains C. No RF transmission starts automatically.
 
+[Serial console command reference](#serial-console-command-reference) | [FX.25 TX](#fx25-to-gnu-radio) | [FX.25 RX](#pluto-to-boostxl) | [SmartRF test](#smartrf-studio-link-test)
+
 ## Current hardware setup
 
 ```text
@@ -87,7 +89,7 @@ The CC1125 generates preamble, sync and CRC in TX. It removes preamble/sync/CRC 
 
 For your original diagram's four-byte preamble, the on-air total is 30 bytes. Your application still supplies only 19 bytes. Matching the diagram alone is insufficient: carrier, modulation, rate, deviation, sync and CRC/whitening settings must agree. A valid Studio Packet RX packet does not require the driver's payload to contain a special application structure. Studio's separate PER/sequence analysis may expect its own payload pattern; the `ping`/`pong` test below uses an application sequence number and should not be confused with Studio's PER protocol.
 
-## Serial console and first link test
+## Serial console command reference
 
 Use your preferred terminal, VS Code's Serial Monitor, or the included monitor:
 
@@ -101,34 +103,173 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools/SerialMonitor.ps1 -Por
 
 Optional `-LogPath session.log` records output. Only one program can open that serial port at a time. Commands are newline-terminated; the MCU buffers incoming UART bytes using interrupts. Reset the Nucleo after opening the monitor to see startup messages, or type `help` / `status`.
 
+Use **115200 baud, 8N1, no flow control**. Enter one lowercase command per line and press Enter (CR, LF or CRLF). Wait for completion before the next command. The examples below are literal. Replace the example values directly, without angle brackets or quotes.
+
+### Which profile do I need first?
+
+At startup the STM32 automatically tries to load `profile user`. Check for `init: OK`.
+A successful boot is enough for ordinary managed packets. After a reset,
+select `profile fx25` again for FX.25. The selection lasts across successive
+sends. The console has no command to print the current profile, so reload
+the desired profile if unsure. This resets manual overrides.
+
+| Goal | First command | Next command | Expected result |
+|---|---|---|---|
+| Receive from PlutoSDR | `profile fx25` | `fxrx` | `FX.25 RX: OK`, then tag and FCS logs |
+| Transmit to GNU Radio | `profile fx25` | `fxsend 07 07ABCDEF` | `FX.25 TX complete len=132` |
+| Transmit to SmartRF Studio Packet RX | `profile user` | `tx 07ABCDEF` | `TX complete len=4 HEX=07ABCDEF` |
+| Receive from SmartRF Studio Packet TX | `profile user` | `rx` | `rx: OK`, then received packet logs |
+| Inspect FX.25 bytes offline | No profile required | `fxdump 07 07ABCDEF` | FIFO hex dump only |
+
+Send `stop` before switching from an active listen or test loop. Wait for
+each command to finish. If a profile fails to load, check its error before
+sending. `help` and `fxdump` can work even when the radio failed to initialize.
+
+### Choose the packet format
+
+| Example | Payload bytes (hex) | Receiver |
+|---|---|---|
+| `fxsend 07 07ABCDEF` | `30 37 41 42 43 44 45 46` (eight ASCII characters) | GNU Radio FX.25 decoder |
+| `tx 07ABCDEF` | `07 AB CD EF` (four binary bytes) | Matching CC1125 managed packet receiver |
+| `tx 3037414243444546` | `30 37 41 42 43 44 45 46` (same eight characters) | Matching CC1125 managed packet receiver |
+
+**The command selects the framing.** Even after `profile fx25`, `tx` sends an ordinary managed packet with no FX.25 correlation tag or Reed-Solomon parity. The GNU Radio FX.25 decoder will skip it. `tx HELLO` fails hex parsing. Use `tx 48454C4C4F` for a managed packet or `fxsend 07 HELLO` for FX.25.
+
+### FX.25 to GNU Radio
+
+Start `../GNU_Radio_Tests/05_CC1125_FX25/cc1125_fx25_rx.grc` (RTL-SDR) or `pluto_fx25_rx.grc` (PlutoSDR) in that folder. Keep the STM32 idle between sends. Do not issue `rx` on the STM32 for this test. Run these lines individually.
+
+```text
+profile fx25
+fxdump 07 07ABCDEF
+fxsend 07 07ABCDEF
+fxsend 05 07ABCDEF
+status
+```
+
+| Command example | Action and arguments |
+|---|---|
+| `profile fx25` | Reset and load 869.225 MHz, 9600 bit/s 2-GFSK, +/-4800 Hz deviation. Wait for OK. |
+| `fxdump 07 HELLO` | Print encoded FIFO bytes in order without RF transmission. Also accepts `05`. Works before profile selection. |
+| `fxsend 07 HELLO` | Send one Tag 07 burst (132 bytes). The padded HDLC block is 64 bytes. |
+| `fxsend 05 HELLO` | Send one Tag 05 burst (291 bytes). The padded HDLC block is 223 bytes. |
+
+Use exactly `07` or `05` and one nonempty ASCII word without spaces. The frame must fit after the AX.25 header, FCS, flags and bit stuffing. If Tag 07 overflows, try Tag 05. Both modes include 24 leading and four trailing flags. The managed 120-byte limit does not apply.
+
+Wait for `FX.25 TX complete len=132` or `len=291`. Only `stop` is accepted during an FX.25 transmission. Verify `RS OK`, `HDLC FCS OK` and the payload in GNU Radio. The STM32 command `rx` listens for managed packets only.
+
+### Pluto to BOOSTXL
+
+Flash `build/fx25-debug/CC1125Driver.elf` containing the new `fxrx` command.
+To rebuild with Ninja and ARM GCC on PATH, run these from the repository root.
+
+```powershell
+cmake --preset Debug -B build/fx25-debug -DCC1125_ENABLE_FAULT_TESTS=OFF
+cmake --build build/fx25-debug
+```
+
+1. Connect BOOSTXL A to the NUCLEO as above. Open the ST-LINK UART at 115200 8N1.
+2. Enter `profile fx25` and wait for OK. Enter `fxrx` and check for `FX.25 RX: OK`.
+3. Start `../GNU_Radio_Tests/05_CC1125_FX25/pluto_fx25_tx.grc` on an authorized test link.
+   Check the Pluto URI. The default Tag 07 transmitter repeats once per second at
+   869.225 MHz, 9600 bit/s, 2-GFSK, +/-4800 Hz, TX attenuation 35 dB.
+4. Look for the following UART output on a clean frame.
+
+```text
+FX.25 tag=07 distance=0/64
+FX.25 tag=07 RS OK corrected=0 HDLC FCS OK info=07ABCDEF
+```
+
+5. Stop the flowgraph, change `tag_number` to `5` and restart it. The STM32
+   searches for both tags automatically. Use `status` to inspect the counters.
+   Send `stop` to leave continuous RX before changing settings or transmitting.
+
+`fxrx` temporarily disables hardware sync and packet processing. It drains the
+FIFO continuously, including noise. The STM32 decodes NRZI, accepts tags with
+up to eight differing bits, corrects up to 16 RS symbols and validates HDLC
+stuffing and FCS. The display assumes the Pluto two-address AX.25 UI header
+of 16 bytes. Nonprintable payload bytes appear as dots.
+
+- `bytes` counts FIFO bytes including idle noise. A rising count alone does not prove reception.
+- If bytes increase but `tags` stays zero, check RF offset, level, modem settings and bit order.
+- `RSfail` counts uncorrectable words. `HDLCfail` includes framing or FCS errors.
+- `valid` counts FCS-passing frames since the last `fxrx`. Managed RX counters are separate.
+- A radio error ends the session. Check status and restart with `profile fx25` then `fxrx`.
+  Avoid debugger pauses during reception. The nominal 25 kHz filter and inherited
+  SmartRF analog settings still require testing on physical hardware.
+
+### Control and diagnostics
+
+| Command example | Action |
+|---|---|
+| `help` | Print the short command list. |
+| `init` | Reset the radio and reload the default user profile, including managed packet settings. Check for `init: OK`. |
+| `status` | Print driver state, MARC state, FIFO levels, TX/RX, CRC, timeout, overflow, underflow, recovery and ping counters. |
+| `stop` | Cancel the active operation and exit RX, burst, ping or pong mode. Use before reconfiguration. |
+| `temp` | Read the CC1125 temperature estimate while idle. Requires the GPIO1/SO to PA1 ADC connection. |
+| `sleep` | Enter radio sleep from idle. |
+| `wake` | Wake the sleeping radio. |
+
+### Managed profiles and packet commands
+
+| Command example | Action and arguments |
+|---|---|
+| `profile user` | Reload the imported SmartRF profile and default packet settings. Use this to return from FX.25. |
+| `profile 1k2` | Load the TI 1.2 kbit/s reference profile. |
+| `profile 50k` | Load the TI 50 kbit/s reference profile. |
+| `tx DEADBEEF` | Send one packet. Supply 1 to 120 bytes as pairs of hex digits, no spaces or 0x prefix. Respect the configured length. |
+| `send19` | Send the 19 bytes from hex 00 through 12 inclusive. |
+| `rx` | Listen for managed packets in repeated 10-second windows until stopped. |
+| `burst 10` | Send 10 numbered 19-byte packets with a 500 ms gap. Count 1 to 100000. |
+| `ping 10` | Send 10 numbered 19-byte requests and check the echoed bytes. Count 1 to 100000. Reply timeout 3 seconds. |
+| `pong` | Listen and echo received managed payloads until stopped. |
+
+### Radio and packet settings
+
+Load the profile first. Reloading a profile resets overrides. Numeric settings use decimal except the hex sync word and `tx` bytes.
+
+| Command example | Action and arguments |
+|---|---|
+| `freq 869225000` | Set carrier in Hz within the profile limits. Prints the actual frequency. |
+| `modem 9600 4800 25000` | Set bit rate (bit/s), deviation (Hz) and RX bandwidth (Hz), in that order. Rate 1 to 100000. Hardware limits and bandwidth checks apply. |
+| `power 38` | Set raw PA ramp field 0 to 63. This value is not dBm. |
+| `preamble 3` | Set managed preamble length in bytes. Valid values are 1 through 8, 12, 24 and 30. |
+| `sync 930B51DE` | Set the 32-bit managed sync word in hexadecimal. |
+| `whitening 0` | Disable (0) or enable (1) hardware whitening. |
+| `crc 1` | Select hardware CRC. 0 disables it, 1 selects IBM, 2 selects CCITT. |
+| `length variable 120` | Set maximum payload size (1 to 120 bytes). The driver supplies the length byte. |
+| `length fixed 4` | Require exactly 4 payload bytes, e.g. `tx DEADBEEF`. Valid lengths are 1 to 120. |
+| `address 1 42` | RX filter mode then decimal address (0 to 255). Mode 0 off, 1 exact, 2 exact plus 00, 3 exact plus 00 and FF. Include any destination byte yourself in the TX payload. |
+
+Successful `freq` or `modem` changes clear the FX.25 selection. Run `profile fx25` again before `fxsend` to reload its nominal settings. The managed framing controls do not customize the FX.25 burst.
+
+### Fault tests
+
+| Command | Action |
+|---|---|
+| `faulttx` | Deliberately trigger TX FIFO underflow. |
+| `faultrx` | Arm the RX overflow test. Supply repeated packets from the other radio. |
+
+Both require a diagnostic build with `CC1125_ENABLE_FAULT_TESTS=ON`. Normal firmware returns `Unsupported`.
+
+### Common console errors
+
+- `Stop radio and select profile fx25 first` means run `stop` if a loop is active, then `profile fx25` and wait for OK. Using `init` afterwards returns to the user profile.
+
+- `Invalid hex` or a hex usage prompt means check for non-hex characters, odd digit count, spaces or excess length.
+- `InvalidArgument` on TX means check the current length mode and byte count. Restore `length variable 120` for a standard variable-length test.
+- `NotConfigured` means the radio lacks a valid configuration or is in a fault state. Run `init` and check its result, then select the desired profile. If initialization fails, check power and SPI before continuing.
+- `Busy` or `FX busy` means wait for completion or use `stop`.
+
+### SmartRF Studio link test
+
+Start with `profile user` on the STM32.
+
 1. Check startup reports `part=58`, revision and `init: OK`. A timeout usually means power, wiring, SO-ready or SPI ownership needs checking.
 2. Put BOOSTXL B in SmartRF Studio **Packet RX** with the same register settings and frequency as the export.
 3. Type `send19`. The console prints the payload when queued and again when local transmission completes. **TX complete means the radio transmitted; it is not proof that the other board received it.** Verify reception in Studio.
 4. Type `rx`. Put Studio in **Packet TX**, sending 19-byte payloads. The console prints received payload, length, CRC, RSSI and raw LQI. Start with 500 ms or greater packet spacing.
 5. Type `stop` before changing configuration or switching roles.
-
-Examples:
-
-```text
-send19
-tx 000102030405060708090A0B0C0D0E0F101112
-rx
-stop
-freq 869225000
-modem 1200 4000 15625
-preamble 3
-sync 930B51DE
-whitening 0
-crc 1
-length variable 120
-address 0 0
-power 38
-status
-sleep
-wake
-```
-
-`power` accepts the raw 0..63 PA ramp field, not dBm. `crc` accepts 0=off, 1=IBM polynomial, 2=CCITT polynomial. In fixed-length mode the supplied payload must have exactly the configured length. The initial driver supports 1..120 payload bytes, including any address/application header.
 
 RX logging pauses reception while the packet is printed and the radio is rearmed. This is deliberate for bring-up; it is not a lossless continuous-stream receiver. `rx` reopens a 10-second receive window after timeout/error. `burst N` sends N numbered 19-byte packets separated by a 500 ms gap after transmission.
 

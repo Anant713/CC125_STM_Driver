@@ -2,6 +2,23 @@
 
 This folder contains the MCU-independent C++17 driver for the CC1125. The chip implements the RF modulation, demodulation and hardware packet engine; the driver configures those features and moves payload bytes through SPI.
 
+## Stream transmission
+
+`startStreamTransmit(bytes, length, timeoutMs)` copies 1 to 512 serialized bytes.
+It requires an idle, configured radio. It temporarily suppresses radio framing.
+Call `process()` frequently to refill the FIFO and consume the final event
+with `getEvent()`. The application polls every millisecond at 9600 bit/s.
+The 120-byte limit below applies to the managed packet API.
+See the [FX.25 bench procedure](../README.md#fx25-to-gnu-radio).
+
+## Continuous FIFO reception
+
+Use `startStreamReceive()` after profile and packet setup. Call `readStream()`
+frequently (the console polls every millisecond). It leaves a byte in the FIFO
+and returns raw levels, including noise. This mode bypasses managed packet
+events. On error consume the error event. Use `cancel()` to restore settings.
+See [Pluto to BOOSTXL](../README.md#pluto-to-boostxl).
+
 ## Architecture and portability
 
 ```text

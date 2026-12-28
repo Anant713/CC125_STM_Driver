@@ -1,4 +1,5 @@
 #include "Cc1125.hpp"
+#include "Profiles/Fx25_9600.hpp"
 #include "Registers.hpp"
 #include "Profiles/Studio1k2.hpp"
 #include "Profiles/UserProfile.hpp"
@@ -297,7 +298,76 @@ void temperatureSensing() {
     CHECK(f.chip.startTransmit(packet,3,1000)==Error::Ok);
     f.port.finishTx();f.chip.process();CHECK(f.chip.getEvent().kind==EventKind::Transmitted);
 }
+void streams() {
+    Fixture f;
+    auto& c=f.chip;
+    auto& p=f.port;
+    CHECK(profiles::loadFx25(c,f.packet)==Error::Ok);
+    CHECK((p.regs[reg::MODCFG_DEV_E]&0x38)==8);
+    const uint32_t frequency=(uint32_t(p.regs[reg::FREQ2])<<16) |
+        (uint32_t(p.regs[reg::FREQ1])<<8) | p.regs[reg::FREQ0];
+    CHECK(std::abs(frequency*40000000.0/(4*65536)-869225000)<80);
+    const uint32_t mantissa=(uint32_t(p.regs[reg::SYMBOL_RATE2]&15)<<16) |
+        (uint32_t(p.regs[reg::SYMBOL_RATE1])<<8) | p.regs[reg::SYMBOL_RATE0];
+    CHECK(std::abs(std::ldexp((1048576.0+mantissa)*40000000,
+        (p.regs[reg::SYMBOL_RATE2]>>4)-39)-9600)<0.01);
+    CHECK(std::abs(std::ldexp((256.0+p.regs[reg::DEVIATION_M])*40000000,
+        (p.regs[reg::MODCFG_DEV_E]&7)-24)-4800)<10);
+    const auto original=p.regs;
+    CHECK(c.startStreamReceive()==Error::Ok);
+    CHECK(p.regs[reg::PKT_CFG0]==0x40 && !(p.regs[reg::SYNC_CFG0]&0x1C));
+    uint8_t buf[32];size_t count=0;
+    for(unsigned i=0;i<300;++i) {
+        p.rx.push_back(uint8_t(i));
+        CHECK(c.readStream(buf,sizeof(buf),count)==Error::Ok);
+        if(i) CHECK(count==1 && buf[0]==uint8_t(i-1));
+    }
+    CHECK(c.cancel()==Error::Ok);
+    for(auto addr:{reg::AGC_CFG1,reg::SYNC_CFG0,reg::PKT_CFG0,reg::PKT_CFG1})
+        CHECK(p.regs[addr]==original[addr]);
+    CHECK(c.startStreamReceive()==Error::Ok);
+    p.regs[reg::MARCSTATE]=17;
+    CHECK(c.readStream(buf,sizeof(buf),count)==Error::RxOverflow);
+    CHECK(c.getEvent().error==Error::RxOverflow);
+    uint8_t data[513];
+    for(size_t i=0;i<sizeof(data);++i) data[i]=uint8_t(i*73);
+    CHECK(c.startStreamTransmit(data,513,1000)==Error::InvalidArgument);
+    for(size_t n:{1,128,132,255,256,291,512}) {
+        CHECK(c.startStreamTransmit(data,n,2000)==Error::Ok);
+        CHECK(c.startStreamTransmit(data,n,2000)==Error::Busy);
+        CHECK(p.regs[reg::PKT_LEN]==uint8_t(n));
+        CHECK(p.regs[reg::PKT_CFG0]==(n>255?0x40:0));
+        CHECK(!p.regs[reg::PREAMBLE_CFG1] && !(p.regs[reg::SYNC_CFG0]&0x1C));
+        CHECK(!p.regs[reg::PKT_CFG1]);
+        for(size_t i=0;i<n;++i) {
+            CHECK(!p.tx.empty() && p.tx.size()<=128 && p.tx.front()==data[i]);
+            p.tx.erase(p.tx.begin());
+            if(!p.regs[reg::PKT_CFG0] && uint8_t(i+1)==p.regs[reg::PKT_LEN]) {
+                CHECK(i+1==n);
+                p.finishTx();
+            }
+            if(i%13==0 || i+1==n) c.process();
+        }
+        CHECK(c.getEvent().kind==EventKind::Transmitted);
+        for(auto a:{reg::PKT_CFG0,reg::PKT_CFG1,reg::PKT_LEN,reg::SYNC_CFG0,reg::PREAMBLE_CFG1})
+            CHECK(p.regs[a]==original[a]);
+    }
+    CHECK(c.startStreamTransmit(data,291,1000)==Error::Ok);
+    CHECK(c.cancel()==Error::Ok && p.regs[reg::PKT_CFG0]==0x20);
+    CHECK(c.startStreamTransmit(data,291,1000)==Error::Ok);
+    p.finishTx();c.process();
+    CHECK(c.getEvent().error==Error::TxUnderflow);
+    CHECK(c.startStreamTransmit(data,291,1000)==Error::Ok);
+    p.tx.resize(60);p.failWriteAddress=reg::PKT_CFG0;c.process();
+    CHECK(c.getEvent().error==Error::Spi);
+    CHECK(c.startStreamTransmit(data,291,10)==Error::Ok);
+    p.us+=11000;c.process();
+    CHECK(c.getEvent().error==Error::Timeout);
+    CHECK(c.startTransmit(data,3,1000)==Error::Ok && p.tx[0]==3);
+}
+
 int main() {
+    streams();
     protocolAndConfig();packetTxRx();faultsAndRecovery();sleepAndOwnership();userProfileAndCalibration();
     temperatureSensing();
     std::puts("PASS: configuration, SPI framing, packet bounds, CRC, FIFO recovery, deadlines, sleep, ownership");

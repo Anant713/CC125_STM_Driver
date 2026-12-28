@@ -51,6 +51,8 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
     Radio/Cc1125.cpp
     Platform/Stm32/Stm32RadioPort.cpp
     App/radio_app.cpp
+    Protocol/Fx25.cpp
+    Protocol/Fx25Rx.cpp
 )
 target_sources(STM32_Drivers PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/Drivers/STM32F4xx_HAL_Driver/Src/stm32f4xx_hal_spi.c)
@@ -58,7 +60,7 @@ target_compile_options(${CMAKE_PROJECT_NAME} PRIVATE -Wall -Wextra -Wpedantic)
 
 # Add include paths
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
-    Radio Platform/Stm32 App
+    Radio Platform/Stm32 App Protocol
 )
 
 # Add project symbols (macros)

@@ -149,6 +149,8 @@ Error Cc1125::flush() {
 }
 Error Cc1125::begin() { return reset(); }
 Error Cc1125::reset() {
+    streamRx_=false;
+    streamLength_=0;
     port_.select(false);
     if (port_.hasResetPin()) { port_.resetPin(true); port_.delayUs(1000); port_.resetPin(false); }
     port_.delayUs(1000);
@@ -336,6 +338,64 @@ Error Cc1125::calibrateHardware() {
     for(size_t i=0;i<3 && e==Error::Ok;++i) e=put(resultRegisters[i],result[chosen][i]);
     return e;
 }
+// Raw FIFO burst. Leave the managed packet cache intact for recovery.
+Error Cc1125::startStreamTransmit(const uint8_t* bytes,size_t length,uint32_t timeoutMs) {
+    auto e=operationAllowed();
+    if(e!=Error::Ok) return e;
+    if(!bytes || !length || length>MaxStream || !validDeadline(timeoutMs))
+        return Error::InvalidArgument;
+    e=flush();
+    if(e==Error::Ok) e=calibrateHardware();
+    infinite_=length>255;
+    const RegisterValue fields[]{
+        {reg::PREAMBLE_CFG1,0}, {reg::SYNC_CFG0,uint8_t(cache_[reg::SYNC_CFG0]&~0x1C)},
+        {reg::PKT_CFG1,0}, {reg::PKT_LEN,uint8_t(length)},
+        {reg::PKT_CFG0,uint8_t(infinite_?0x40:0)}
+    };
+    for(const auto& field:fields) if(e==Error::Ok) e=put(field.address,field.value,false);
+    std::memcpy(stream_.data(),bytes,length);
+    streamLength_=length;
+    queued_=length<128?length:128;
+    if(e==Error::Ok) e=transaction(0x3F,false,stream_.data(),queued_,true);
+    started_=port_.millis();
+    timeout_=timeoutMs;
+    if(e==Error::Ok) e=command(STX);
+    if(e!=Error::Ok) return fail(e);
+    state_=State::Transmitting;
+    return Error::Ok;
+}
+
+Error Cc1125::serviceStream(uint8_t fifoBytes) {
+    if(fifoBytes>128 || fifoBytes>queued_) return Error::MalformedPacket;
+    // SWRU295E 8.1.5. Use bytes drained, not bytes submitted to SPI.
+    // Leave margin for bytes in the modulator when switching length mode.
+    const size_t remaining=streamLength_-queued_+fifoBytes;
+    if(infinite_ && remaining<=240) {
+        auto e=put(reg::PKT_CFG0,0,false);
+        if(e!=Error::Ok) return e;
+        infinite_=false;
+    }
+    if(queued_==streamLength_) return Error::Ok;
+    if(!fifoBytes) return Error::TxUnderflow;
+    if(fifoBytes>64) return Error::Ok;
+    const size_t space=128-fifoBytes;
+    const size_t left=streamLength_-queued_;
+    const size_t count=left<space?left:space;
+    auto e=transaction(0x3F,false,stream_.data()+queued_,count,true);
+    if(e==Error::Ok) queued_+=count;
+    return e;
+}
+
+Error Cc1125::restorePacketFields() {
+    const uint16_t fields[]{reg::PREAMBLE_CFG1,reg::SYNC_CFG0,reg::PKT_CFG1,reg::PKT_LEN,reg::PKT_CFG0};
+    for(auto addr:fields) {
+        auto e=put(addr,cache_[addr],false);
+        if(e!=Error::Ok) return e;
+    }
+    streamLength_=0;
+    return Error::Ok;
+}
+
 Error Cc1125::startTransmit(const uint8_t* bytes,size_t length,uint32_t timeoutMs) {
     auto e=operationAllowed();
     if(e!=Error::Ok) return e;
@@ -360,6 +420,46 @@ Error Cc1125::transmitBlocking(const uint8_t* data,size_t length,uint32_t timeou
     while(state_==State::Transmitting) { process();port_.delayUs(100); }
     return getEvent().error;
 }
+Error Cc1125::startStreamReceive() {
+    auto e=operationAllowed();
+    if(e!=Error::Ok) return e;
+    e=flush();
+    if(e==Error::Ok) e=calibrateHardware();
+    // No hardware sync, no packet transformations, infinite length.
+    // Keep AGC tracking even when the first samples are idle noise.
+    uint8_t agc=0;
+    if(e==Error::Ok) e=readRegister(reg::AGC_CFG1,agc);
+    if(e==Error::Ok) e=put(reg::AGC_CFG1,uint8_t(agc&31),false);
+    if(e==Error::Ok) e=put(reg::SYNC_CFG0,uint8_t(cache_[reg::SYNC_CFG0]&~0x1C),false);
+    if(e==Error::Ok) e=put(reg::PKT_CFG1,0,false);
+    if(e==Error::Ok) e=put(reg::PKT_CFG0,0x40,false);
+    if(e==Error::Ok) e=command(SRX);
+    if(e!=Error::Ok) return fail(e);
+    started_=port_.millis();
+    streamRx_=true;
+    state_=State::Receiving;
+    return Error::Ok;
+}
+
+Error Cc1125::readStream(uint8_t* dest,size_t capacity,size_t& count) {
+    count=0;
+    if(!streamRx_) return Error::NotConfigured;
+    if(!dest || !capacity) return Error::InvalidArgument;
+    Diagnostics d{};
+    auto e=readDiagnostics(d);
+    if(e!=Error::Ok) return fail(e);
+    if(d.marcState==RxError || d.rxBytes>128) return fail(Error::RxOverflow);
+    // SRX can briefly report IDLE before the synthesizer settles.
+    if(d.marcState==Idle && uint32_t(port_.millis()-started_)>=100) return fail(Error::NoPacket);
+    // Leave one byte in the FIFO during concurrent reception.
+    if(d.rxBytes<2) return Error::Ok;
+    const size_t available=d.rxBytes-1;
+    count=available<capacity?available:capacity;
+    e=transaction(0x3F,true,dest,count,true);
+    if(e!=Error::Ok) {count=0;return fail(e);}
+    return Error::Ok;
+}
+
 Error Cc1125::startReceive(uint32_t timeoutMs) {
     auto e=operationAllowed();
     if(e!=Error::Ok) return e;
@@ -445,12 +545,20 @@ Error Cc1125::readTemperatureCelsius(TemperatureReading& reading,
     return Error::Ok;
 }
 void Cc1125::process() {
+    if(streamRx_) return; // readStream services continuous reception
     if(state_!=State::Receiving && state_!=State::Transmitting) return;
     Diagnostics d{};
     auto e=readDiagnostics(d);
     if(e!=Error::Ok) {fail(e);return;}
     if(d.marcState==RxError) {fail(Error::RxOverflow);return;}
     if(d.marcState==TxError) {fail(Error::TxUnderflow);return;}
+    if(state_==State::Transmitting && streamLength_) {
+        if(d.marcState==Idle && !d.txBytes) {
+            if(queued_!=streamLength_ || infinite_) {fail(Error::TxUnderflow);return;}
+            e=restorePacketFields();
+        } else e=serviceStream(d.txBytes);
+        if(e!=Error::Ok) {fail(e);return;}
+    }
     if(state_==State::Transmitting && d.marcState==Idle && d.txBytes==0) {
         state_=State::Idle;++statistics_.txPackets;event_={EventKind::Transmitted,Error::Ok};return;
     }
@@ -491,6 +599,8 @@ Error Cc1125::restore() {
     return Error::Ok;
 }
 Error Cc1125::recover() {
+    streamRx_=false;
+    streamLength_=0;
     if(state_==State::Sleeping) return Error::Busy;
     if(!profileValid_) {state_=State::Fault;return Error::NotConfigured;}
     packetPending_=faultRx_=false;event_={};
@@ -523,6 +633,8 @@ Error Cc1125::cancel() {
     if(state_==State::Uninitialized || state_==State::Fault) return Error::NotConfigured;
     auto e=flush();
     if(e!=Error::Ok) return fail(e);
+    if(streamLength_) {e=restorePacketFields();if(e!=Error::Ok) return fail(e);}
+    if(streamRx_) {streamRx_=false;e=restore();if(e!=Error::Ok) return fail(e);}
     if(faultRx_) {e=restore();if(e!=Error::Ok) return fail(e);}
     faultRx_=packetPending_=false;event_={};state_=State::Idle;return Error::Ok;
 }
